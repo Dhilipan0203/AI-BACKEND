@@ -47,8 +47,10 @@ logger = logging.getLogger(__name__)
 
 # ─── CONFIG ───────────────────────────────────────────────────────────────────
 
-GEMINI_MODEL      = "gemini-2.5-pro"
-TEMPERATURE       = 0.2
+# gemini-2.0-flash: stable, production-ready, supports temperature=0.2.
+# gemini-2.5-pro has mandatory thinking that conflicts with temperature != 1.
+GEMINI_MODEL = "gemini-2.0-flash"
+TEMPERATURE  = 0.2
 
 MAX_SOURCES       = 3
 MAX_CONTENT_LENGTH = 5000
@@ -446,7 +448,7 @@ def run_research_pipeline(
         _log(f"Critic review complete. Quality score: {review.get('score', 0)}/10.", "info")
         _step("critic", "done")
     except Exception as exc:
-        _log(f"Critic agent failed (non-fatal): {exc}", "warn")
+        _log(f"Critic agent failed (non-fatal) [{type(exc).__name__}]: {exc}", "warn")
         _step("critic", "error")
 
     state["review"] = review

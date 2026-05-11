@@ -1,14 +1,16 @@
 """
 agents.py — Reader and Writer agent chains (Google Gemini backend)
 
-All Groq/llama references removed.  Replaced with ChatGoogleGenerativeAI
-using gemini-2.5-pro at temperature=0.2 for low hallucination.
+Model: gemini-2.0-flash
+  - Production-stable, fast, no thinking-mode conflicts.
+  - Supports temperature=0.2 without API errors.
+  - Fits comfortably within the 55 s Vercel proxy timeout.
 
-Architecture unchanged:
-  - search_agent()     → Tavily web search (unchanged)
-  - process_content()  → Reader agent  (Gemini)
-  - generate_report()  → Writer agent  (Gemini)
-  - All return shapes identical to original
+Resilience improvements over previous version:
+  - process_content() never returns [] on LLM failure — raw-text fallback
+    ensures the pipeline always has something to write about.
+  - Actual exception text is now surfaced in logs (was silently swallowed).
+  - generate_report() similarly falls back gracefully.
 """
 
 from dotenv import load_dotenv
@@ -48,15 +50,17 @@ CHUNK_SIZE        = 2000
 MAX_CHUNKS        = 3
 MAX_SOURCE_LENGTH = 6000
 
-GEMINI_MODEL      = "gemini-2.5-pro"
-TEMPERATURE       = 0.2
+# gemini-2.0-flash: stable, fast, no thinking-mode temperature conflict.
+# gemini-2.5-pro has mandatory thinking that requires temperature=1 — not used.
+GEMINI_MODEL = "gemini-2.0-flash"
+TEMPERATURE  = 0.2
 
 
 # ─── OUTPUT SCHEMAS ───────────────────────────────────────────────────────────
 
 class ReaderOutput(BaseModel):
-    summary:    str        = Field(description="Clean summarized research content")
-    key_points: List[str]  = Field(description="Important extracted points")
+    summary:    str       = Field(description="Clean summarized research content")
+    key_points: List[str] = Field(description="Important extracted points")
 
 
 class WriterOutput(BaseModel):
@@ -71,8 +75,8 @@ class WriterOutput(BaseModel):
 # ─── SAFE JSON PARSER ─────────────────────────────────────────────────────────
 
 def _safe_parse_json(text: str, defaults: dict) -> dict:
-    """Extract a JSON object from LLM text with multiple fallback strategies."""
-    # Strategy 1 — strip ```json … ``` fences
+    """Extract a JSON object from LLM output with multiple fallback strategies."""
+    # 1 — strip ```json … ``` fences
     fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE)
     if fence:
         try:
@@ -80,7 +84,7 @@ def _safe_parse_json(text: str, defaults: dict) -> dict:
         except Exception:
             pass
 
-    # Strategy 2 — find outermost { … }
+    # 2 — find outermost { … }
     start = text.find("{")
     end   = text.rfind("}")
     if start != -1 and end != -1 and end > start:
@@ -95,12 +99,12 @@ def _safe_parse_json(text: str, defaults: dict) -> dict:
 
 _READER_DEFAULTS = {"summary": "", "key_points": []}
 _WRITER_DEFAULTS = {
-    "title": "Research Report",
+    "title":        "Research Report",
     "introduction": "",
     "key_findings": [],
-    "analysis": "",
-    "conclusion": "",
-    "sources": [],
+    "analysis":     "",
+    "conclusion":   "",
+    "sources":      [],
 }
 
 
@@ -172,8 +176,7 @@ writer_prompt = PromptTemplate.from_template(_WRITER_TEMPLATE)
 
 
 # ─── LAZY LLM + CHAIN FACTORY ─────────────────────────────────────────────────
-# ChatGoogleGenerativeAI is created on first use, never at import time.
-# A missing GOOGLE_API_KEY will NOT crash the module on startup.
+# Built on first use — a missing GOOGLE_API_KEY will NOT crash startup.
 
 _reader_chain = None
 _writer_chain = None
@@ -199,16 +202,14 @@ def _make_llm(max_output_tokens: int = 2048) -> ChatGoogleGenerativeAI:
 def _get_reader_chain():
     global _reader_chain
     if _reader_chain is None:
-        llm = _make_llm(max_output_tokens=2048)
-        _reader_chain = reader_prompt | llm | StrOutputParser()
+        _reader_chain = reader_prompt | _make_llm(max_output_tokens=2048) | StrOutputParser()
     return _reader_chain
 
 
 def _get_writer_chain():
     global _writer_chain
     if _writer_chain is None:
-        llm = _make_llm(max_output_tokens=4096)
-        _writer_chain = writer_prompt | llm | StrOutputParser()
+        _writer_chain = writer_prompt | _make_llm(max_output_tokens=4096) | StrOutputParser()
     return _writer_chain
 
 
@@ -233,7 +234,7 @@ def search_agent(query: str, max_results: int = MAX_RESULTS) -> dict:
 def chunk_text(text: str, chunk_size: int = CHUNK_SIZE) -> List[str]:
     if not text:
         return []
-    text = text[:MAX_SOURCE_LENGTH]
+    text   = text[:MAX_SOURCE_LENGTH]
     chunks = [text[i: i + chunk_size] for i in range(0, len(text), chunk_size)]
     return chunks[:MAX_CHUNKS]
 
@@ -241,6 +242,12 @@ def chunk_text(text: str, chunk_size: int = CHUNK_SIZE) -> List[str]:
 # ─── PROCESS CONTENT (Reader Agent) ──────────────────────────────────────────
 
 def process_content(content: str) -> list:
+    """
+    Extract summaries and key points from raw scraped content.
+
+    Resilience: if the LLM call fails for a chunk, a raw-text fallback is
+    used so the pipeline never aborts with an empty result.
+    """
     logger.warning("Reader processing started")
     chunks = chunk_text(content)
     if not chunks:
@@ -252,36 +259,53 @@ def process_content(content: str) -> list:
         try:
             raw    = _get_reader_chain().invoke({"content": chunk})
             parsed = _safe_parse_json(raw, _READER_DEFAULTS.copy())
-            processed_chunks.append({
-                "summary":    parsed.get("summary", ""),
-                "key_points": parsed.get("key_points", []),
-            })
-        except Exception as exc:
-            logger.error("Chunk %d failed: %s", idx + 1, exc)
 
-    logger.warning("Reader processing completed")
+            summary    = parsed.get("summary", "").strip()
+            key_points = parsed.get("key_points", [])
+
+            # If LLM returned empty content fall back to raw text
+            if not summary and not key_points:
+                logger.warning("Chunk %d: LLM returned empty — using raw fallback", idx + 1)
+                summary = chunk[:600].strip()
+
+            processed_chunks.append({"summary": summary, "key_points": key_points})
+
+        except Exception as exc:
+            # Surface the real error, then fall back to raw text
+            logger.error("Chunk %d LLM error (%s): %s", idx + 1, type(exc).__name__, exc)
+            processed_chunks.append({
+                "summary":    chunk[:600].strip(),
+                "key_points": [],
+            })
+
+    logger.warning("Reader processing completed — %d chunk(s)", len(processed_chunks))
     return processed_chunks
 
 
 # ─── GENERATE REPORT (Writer Agent) ──────────────────────────────────────────
 
 def generate_report(processed_data: str, sources) -> dict:
+    """
+    Produce a structured research report from processed content.
+
+    Falls back to a minimal dict if the LLM call fails entirely.
+    """
     logger.warning("Writer Agent started")
 
     if not processed_data:
         return {
-            "title": "No Report",
+            "title":        "No Report",
             "introduction": "Insufficient data",
             "key_findings": [],
-            "analysis": "No usable information found.",
-            "conclusion": "Unable to generate report.",
-            "sources": list(sources) if sources else [],
+            "analysis":     "No usable information found.",
+            "conclusion":   "Unable to generate report.",
+            "sources":      list(sources) if sources else [],
         }
 
-    try:
-        compact_data    = str(processed_data)[:4000]
-        compact_sources = list(sources)[:3] if sources else []
+    compact_data    = str(processed_data)[:4000]
+    compact_sources = list(sources)[:3] if sources else []
 
+    try:
         raw    = _get_writer_chain().invoke({
             "data":    compact_data,
             "sources": str(compact_sources),
@@ -295,14 +319,15 @@ def generate_report(processed_data: str, sources) -> dict:
         return parsed
 
     except Exception as exc:
-        logger.error("Report generation failed: %s", exc)
+        logger.error("Writer LLM error (%s): %s", type(exc).__name__, exc)
+        # Return a minimal report built from raw data so the user gets something
         return {
-            "title": "Generation Failed",
-            "introduction": "",
+            "title":        "Research Summary",
+            "introduction": compact_data[:400],
             "key_findings": [],
-            "analysis": str(exc),
-            "conclusion": "",
-            "sources": list(sources) if sources else [],
+            "analysis":     compact_data[400:1200],
+            "conclusion":   "Report generated from raw data due to a processing error.",
+            "sources":      compact_sources,
         }
 
 

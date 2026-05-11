@@ -49,6 +49,9 @@ app.add_middleware(
 
 # ─── In-memory stats (resets on server restart) ───────────────────────────────
 
+# Tavily free plan: 1000 API credits/month. Each /chat = 1 search credit.
+TAVILY_SEARCH_LIMIT = 1000
+
 _stats: dict = {
     "total_queries":      0,
     "successful_queries": 0,
@@ -153,13 +156,17 @@ async def status():
     success = _stats["successful_queries"]
     times  = list(_stats["response_times"])
     return {
-        "total_queries":      total,
-        "successful_queries": success,
-        "failed_queries":     _stats["failed_queries"],
-        "success_rate":       round(success / total * 100, 1) if total > 0 else 0.0,
+        "total_queries":         total,
+        "successful_queries":    success,
+        "failed_queries":        _stats["failed_queries"],
+        "success_rate":          round(success / total * 100, 1) if total > 0 else 0.0,
         "avg_response_time_sec": round(sum(times) / len(times), 1) if times else 0.0,
-        "last_query_at":      _stats["last_query_at"],
-        "last_run":           _stats["last_run"],
+        "last_query_at":         _stats["last_query_at"],
+        "last_run":              _stats["last_run"],
+        # Search credit tracking (each pipeline run = 1 Tavily call)
+        "searches_used":         total,
+        "search_limit":          TAVILY_SEARCH_LIMIT,
+        "searches_remaining":    max(0, TAVILY_SEARCH_LIMIT - total),
     }
 
 

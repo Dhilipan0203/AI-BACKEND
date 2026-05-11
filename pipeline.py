@@ -52,10 +52,10 @@ logger = logging.getLogger(__name__)
 GEMINI_MODEL = "gemini-2.0-flash"
 TEMPERATURE  = 0.2
 
-MAX_SOURCES       = 3
-MAX_CONTENT_LENGTH = 5000
-MIN_WORDS         = 30
-MAX_URLS_TO_SCRAPE = 3
+MAX_SOURCES        = 5
+MAX_CONTENT_LENGTH = 10000
+MIN_WORDS          = 30
+MAX_URLS_TO_SCRAPE = 5
 
 # ─── CONTENT CLEANER ─────────────────────────────────────────────────────────
 
@@ -269,7 +269,7 @@ def scrape_single_source(result_item: dict, log_cb=None):
     raw = result_item.get("raw_content", "") or ""
     if raw.strip() and is_valid_content(raw):
         _log(f"Tavily content used: {url[:60]}", "info")
-        return {"url": url, "content": _clean_text(raw[:3000])}
+        return {"url": url, "content": _clean_text(raw[:5000])}
 
     # Priority 2 — HTTP scrape
     try:
@@ -288,7 +288,7 @@ def scrape_single_source(result_item: dict, log_cb=None):
         return None
 
     _log(f"HTTP scraped OK: {url[:60]}", "info")
-    return {"url": url, "content": _clean_text(content[:3000])}
+    return {"url": url, "content": _clean_text(content[:5000])}
 
 
 # ─── PARALLEL SCRAPING ───────────────────────────────────────────────────────
@@ -471,8 +471,8 @@ def run_research_pipeline(
 
     try:
         raw_critic = _get_critic_chain().invoke({
-            "report":         str(report)[:3000],
-            "source_content": raw_content[:3000],
+            "report":         str(report)[:5000],
+            "source_content": raw_content[:5000],
         })
         review = _safe_parse_json(raw_critic, _CRITIC_DEFAULTS.copy())
         _log(f"Critic review complete. Quality score: {review.get('score', 0)}/10.", "info")

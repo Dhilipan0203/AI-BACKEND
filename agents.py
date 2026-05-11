@@ -34,6 +34,7 @@ from tools import web_search
 
 # ─── CONTENT CLEANER ─────────────────────────────────────────────────────────
 
+# Step 1 — strip HTML, image markdown, source separators
 _NOISE_RE_A = re.compile(
     r'!\[[^\]]{0,200}\]\([^)]{0,500}\)'   # ![alt](url)
     r'|!\[[^\]]{0,200}\]\[[^\]]{0,200}\]'  # ![alt][ref]
@@ -42,9 +43,30 @@ _NOISE_RE_A = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
+# Step 2 — remove ALL markdown links entirely (both nav and inline)
+_MD_LINK_RE   = re.compile(r'\[[^\]]{0,300}\]\([^)]{0,500}\)', re.DOTALL)
 
-def _clean_chunk(text: str, max_len: int = 600) -> str:
+# Step 3 — remove bare URLs
+_BARE_URL_RE  = re.compile(r'https?://\S+')
+
+# Step 4 — website UI boilerplate lines to drop entirely
+_UI_LINES_RE  = re.compile(
+    r'^(?:COMMents?|READ\s+LATER|SEE\s+ALL|Remove|Share|Tweet|Pin\s+It|'
+    r'Save|Print|Email\s+this|Follow\s+us|Subscribe|Sign\s+(?:in|up)|'
+    r'Log\s+in|Newsletter|Breaking\s+News|Trending|Most\s+Read|'
+    r'Also\s+Read|Related\s+Articles?|Advertisement|Sponsored|'
+    r'Photo\s+Credit\s*:.*|.*\|\s*Photo\s+Credit.*|'
+    r'\d+\s+MINS?\s+READ|Published\s*:.*IST.*|'
+    r'Updated\s*:.*IST.*)\s*$',
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _clean_chunk(text: str, max_len: int = 800) -> str:
     text = _NOISE_RE_A.sub(' ', text)
+    text = _MD_LINK_RE.sub(' ', text)
+    text = _BARE_URL_RE.sub(' ', text)
+    text = _UI_LINES_RE.sub('', text)
     text = re.sub(r'[ \t]{2,}', ' ', text)
     text = re.sub(r'\n{3,}', '\n\n', text)
     return text.strip()[:max_len]
@@ -63,10 +85,10 @@ logger = logging.getLogger(__name__)
 
 # ─── CONFIG ───────────────────────────────────────────────────────────────────
 
-MAX_RESULTS       = 3
-CHUNK_SIZE        = 2000
-MAX_CHUNKS        = 3
-MAX_SOURCE_LENGTH = 6000
+MAX_RESULTS       = 5
+CHUNK_SIZE        = 2500
+MAX_CHUNKS        = 4
+MAX_SOURCE_LENGTH = 10000
 
 # gemini-2.0-flash: stable, fast, no thinking-mode temperature conflict.
 # gemini-2.5-pro has mandatory thinking that requires temperature=1 — not used.
@@ -156,49 +178,45 @@ this structure:
 """
 
 _WRITER_TEMPLATE = """\
-You are a professional research analyst. Write a detailed, well-structured research report \
-using ONLY the verified information provided below.
+You are a professional research analyst. Write a comprehensive, detailed, well-structured \
+research report using ONLY the verified information provided below.
 
 STRICT RULES:
-- Use ONLY the data provided — no external knowledge, no invented facts or statistics
-- Write clean, readable English prose — no navigation menus, no cookie notices, no ads
-- Do NOT reproduce website navigation items (HOME, WORLD, BUSINESS, etc.)
-- Do NOT include image tags, raw URLs in paragraphs, or "--- SOURCE ---" markers
-- If data is thin, say so honestly rather than padding with noise
-- Every claim must come directly from the research data
+- Use ONLY the information in the RESEARCH DATA section — no outside knowledge
+- Do NOT invent statistics, quotes, or facts not present in the data
+- Write in clean, fluent English prose — NO navigation menus, NO UI buttons, NO "COMMents"
+- Do NOT reproduce website UI text (READ LATER, SEE ALL, Subscribe, etc.)
+- Do NOT include raw URLs, image tags, or source-separator markers in the report body
+- Be THOROUGH — each section should have substantial content
+- If data is limited, say so clearly rather than padding with noise
 
-VERIFIED RESEARCH DATA:
+RESEARCH DATA:
 {data}
 
-SOURCE URLS:
-{sources}
+Write the complete research report now in clean Markdown. \
+Fill every section with real, detailed content from the data above:
 
-Write the complete research report in clean Markdown using EXACTLY this structure \
-(fill every section with real content from the data above):
+# [Write a specific, descriptive title about this exact topic]
 
-# [Write a specific, descriptive title about this topic]
-
-[Write 2-3 sentences introducing the topic and what the research covers]
+[Write a strong 3-5 sentence introduction that sets the context and summarises \
+what this research covers and why it matters.]
 
 ## Key Findings
 
-- [Specific finding directly from the research data]
-- [Specific finding directly from the research data]
-- [Specific finding directly from the research data]
-- [Add more findings if the data supports them]
+- [Specific, detailed finding from the data]
+- [Specific, detailed finding from the data]
+- [Specific, detailed finding from the data]
+- [Add every additional finding the data supports — aim for 5-7 points]
 
 ## Detailed Analysis
 
-[Write 2-4 paragraphs of in-depth analysis based strictly on the research data. \
-Explain context, significance, and implications.]
+[Write 3-5 thorough paragraphs analysing the topic in depth. Cover context, \
+background, significance, implications, and any contrasting viewpoints found in the data. \
+Each paragraph should be at least 3-4 sentences.]
 
 ## Conclusion
 
-[Write 2-3 sentences summarising the main takeaways from the research.]
-
-## Sources
-
-{sources}
+[Write 3-4 sentences summarising the main takeaways and their significance.]
 """
 
 reader_prompt = PromptTemplate.from_template(_READER_TEMPLATE)
@@ -319,24 +337,13 @@ def process_content(content: str) -> list:
 
 # ─── GENERATE REPORT (Writer Agent) ──────────────────────────────────────────
 
-_NAV_NOISE_RE = re.compile(
-    r'^(?:HOME|WORLD|INDIA|BUSINESS|SPORT|HEALTH|TECH|POLITICS|SCIENCE|'
-    r'ENTERTAINMENT|MAGAZINE|DEFENCE|MIDDLE\s*EAST|SUBSCRIBE|MENU|LOGIN|'
-    r'SIGN\s*IN|SEARCH|ABOUT|CONTACT|FOLLOW\s*US)\s*$',
-    re.IGNORECASE | re.MULTILINE,
-)
-
-
 def _strip_nav_noise(text: str) -> str:
-    """Remove website navigation lines and broken markdown link fragments."""
-    # Remove nav menu lines
-    text = _NAV_NOISE_RE.sub('', text)
-    # Remove plain markdown links [text](url) — keep text only
-    text = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', text)
-    # Remove broken link fragments like ](url "title")
+    """Final pass: remove any remaining UI/nav noise from LLM output."""
+    text = _MD_LINK_RE.sub(' ', text)        # drop any leftover markdown links
+    text = _BARE_URL_RE.sub('', text)        # drop bare URLs
+    text = _UI_LINES_RE.sub('', text)        # drop UI boilerplate lines
+    # Drop broken link fragments
     text = re.sub(r'\]\([^)]*\)', '', text)
-    # Remove bare http(s) URLs
-    text = re.sub(r'https?://\S+', '', text)
     text = re.sub(r'\n{3,}', '\n\n', text)
     return text.strip()
 
@@ -344,76 +351,70 @@ def _strip_nav_noise(text: str) -> str:
 def generate_report(processed_data: str, sources) -> str:
     """
     Produce a clean Markdown research report from processed content.
-    Returns a plain string (not a dict) — pipeline._format_report_to_markdown
-    passes strings through unchanged.
+    Returns a plain markdown string. Sources are appended after the LLM call
+    so the template only needs one variable {data} — no double-variable issues.
     """
     logger.warning("Writer Agent started")
 
-    compact_sources_str = "\n".join(list(sources)[:3]) if sources else "No sources available"
+    source_list  = list(sources)[:5] if sources else []
+    sources_md   = "\n".join(f"- {u}" for u in source_list) or "No sources available"
+
+    def _with_sources(body: str) -> str:
+        return f"{body.rstrip()}\n\n## Sources\n\n{sources_md}"
 
     if not processed_data or not processed_data.strip():
-        return (
+        return _with_sources(
             "# Research Report\n\n"
             "Insufficient data was retrieved for this query. "
-            "Please try rephrasing your question.\n\n"
-            f"## Sources\n\n{compact_sources_str}"
+            "Please try rephrasing your question."
         )
 
-    # Clean the processed data before sending to Writer
-    compact_data = _strip_nav_noise(
-        _clean_chunk(str(processed_data), max_len=4500)
-    )
+    # Deep-clean before sending to Writer
+    compact_data = _clean_chunk(str(processed_data), max_len=6000)
+    compact_data = _strip_nav_noise(compact_data)
 
     if not compact_data.strip():
-        return (
+        return _with_sources(
             "# Research Report\n\n"
-            "The retrieved sources did not contain enough readable content for this query.\n\n"
-            f"## Sources\n\n{compact_sources_str}"
+            "The retrieved sources did not contain enough readable content."
         )
 
     try:
-        # Fresh chain each call — avoids stale cached chain after prior errors
         chain  = _make_writer_chain()
-        report = chain.invoke({
-            "data":    compact_data,
-            "sources": compact_sources_str,
-        })
+        report = chain.invoke({"data": compact_data})
         report = report.strip()
 
-        # If Gemini accidentally returned JSON, convert it gracefully
-        if report.startswith("{"):
+        # If Gemini accidentally returned JSON, convert gracefully
+        if report.lstrip().startswith("{"):
             parsed = _safe_parse_json(report, {})
             if parsed.get("title"):
-                lines = [f"# {parsed['title']}"]
+                parts = [f"# {parsed['title']}"]
                 if parsed.get("introduction"):
-                    lines.append(f"\n{parsed['introduction']}")
+                    parts.append(f"\n{parsed['introduction']}")
                 if parsed.get("key_findings"):
-                    lines.append("\n## Key Findings")
+                    parts.append("\n## Key Findings")
                     for f in parsed["key_findings"]:
-                        lines.append(f"- {f}")
+                        parts.append(f"- {f}")
                 if parsed.get("analysis"):
-                    lines.append(f"\n## Detailed Analysis\n\n{parsed['analysis']}")
+                    parts.append(f"\n## Detailed Analysis\n\n{parsed['analysis']}")
                 if parsed.get("conclusion"):
-                    lines.append(f"\n## Conclusion\n\n{parsed['conclusion']}")
-                lines.append(f"\n## Sources\n\n{compact_sources_str}")
-                report = "\n".join(lines)
+                    parts.append(f"\n## Conclusion\n\n{parsed['conclusion']}")
+                report = "\n".join(parts)
 
-        # Final safety strip — remove any navigation noise Gemini might echo
+        # Final safety pass — strip any UI noise Gemini echoed from the data
         report = _strip_nav_noise(report)
 
+        if not report.strip():
+            return _with_sources(f"# Research Report\n\n{compact_data[:1000]}")
+
         logger.warning("Writer Agent completed — %d chars", len(report))
-        return report if report.strip() else (
-            f"# Research Report\n\n{compact_data[:800]}\n\n## Sources\n\n{compact_sources_str}"
-        )
+        return _with_sources(report)
 
     except Exception as exc:
         logger.error("Writer LLM error (%s): %s", type(exc).__name__, exc)
-        # Clean fallback — show the best summary text we have
         clean = _strip_nav_noise(compact_data)
-        return (
-            f"# Research Summary\n\n"
-            f"{clean[:600]}\n\n"
-            f"## Sources\n\n{compact_sources_str}"
+        return _with_sources(
+            f"# Research Report\n\n{clean[:1200]}"
         )
 
 

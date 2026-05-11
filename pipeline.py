@@ -57,6 +57,28 @@ MAX_CONTENT_LENGTH = 5000
 MIN_WORDS         = 30
 MAX_URLS_TO_SCRAPE = 3
 
+# ─── CONTENT CLEANER ─────────────────────────────────────────────────────────
+
+# Patterns to strip from scraped web content before passing to LLMs
+_NOISE_RE = re.compile(
+    r'!\[[^\]]{0,200}\]\([^)]{0,500}\)'  # markdown images  ![alt](url)
+    r'|!\[[^\]]{0,200}\]\[[^\]]{0,200}\]'  # markdown img refs ![alt][ref]
+    r'|<[a-zA-Z/][^>]{0,300}>'             # HTML tags
+    r'|(?:https?://\S+\.(?:png|jpg|jpeg|gif|webp|svg|ico)(?:\?\S*)?)',  # bare image URLs
+    re.IGNORECASE,
+)
+
+_MULTI_BLANK_RE = re.compile(r'\n{3,}')
+_MULTI_SPACE_RE = re.compile(r'[ \t]{2,}')
+
+
+def _clean_text(text: str) -> str:
+    """Strip image markdown, HTML tags, and noise from scraped text."""
+    text = _NOISE_RE.sub(' ', text)
+    text = _MULTI_SPACE_RE.sub(' ', text)
+    text = _MULTI_BLANK_RE.sub('\n\n', text)
+    return text.strip()
+
 
 # ─── CRITIC OUTPUT SCHEMA ─────────────────────────────────────────────────────
 
@@ -239,7 +261,7 @@ def scrape_single_source(result_item: dict, log_cb=None):
     raw = result_item.get("raw_content", "") or ""
     if raw.strip() and is_valid_content(raw):
         _log(f"Tavily content used: {url[:60]}", "info")
-        return {"url": url, "content": raw[:2000]}
+        return {"url": url, "content": _clean_text(raw[:3000])}
 
     # Priority 2 — HTTP scrape
     try:
@@ -247,18 +269,18 @@ def scrape_single_source(result_item: dict, log_cb=None):
     except Exception as exc:
         _log(f"Scrape exception for {url}: {exc}", "warn")
         snippet = result_item.get("snippet", "") or ""
-        return {"url": url, "content": snippet} if snippet.strip() else None
+        return {"url": url, "content": _clean_text(snippet)} if snippet.strip() else None
 
     if scraped.get("status") != "success":
         snippet = result_item.get("snippet", "") or ""
-        return {"url": url, "content": snippet} if snippet.strip() else None
+        return {"url": url, "content": _clean_text(snippet)} if snippet.strip() else None
 
     content = scraped.get("content", "")
     if not is_valid_content(content):
         return None
 
     _log(f"HTTP scraped OK: {url[:60]}", "info")
-    return {"url": url, "content": content[:2000]}
+    return {"url": url, "content": _clean_text(content[:3000])}
 
 
 # ─── PARALLEL SCRAPING ───────────────────────────────────────────────────────

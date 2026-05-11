@@ -32,6 +32,24 @@ from pydantic import BaseModel, Field
 from tools import web_search
 
 
+# ─── CONTENT CLEANER ─────────────────────────────────────────────────────────
+
+_NOISE_RE_A = re.compile(
+    r'!\[[^\]]{0,200}\]\([^)]{0,500}\)'   # ![alt](url)
+    r'|!\[[^\]]{0,200}\]\[[^\]]{0,200}\]'  # ![alt][ref]
+    r'|---\s*SOURCE:.*?---'                # --- SOURCE: url ---
+    r'|<[a-zA-Z/][^>]{0,300}>',            # HTML tags
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _clean_chunk(text: str, max_len: int = 600) -> str:
+    text = _NOISE_RE_A.sub(' ', text)
+    text = re.sub(r'[ \t]{2,}', ' ', text)
+    text = re.sub(r'\n{3,}', '\n\n', text)
+    return text.strip()[:max_len]
+
+
 # ─── ENV + LOGGING ────────────────────────────────────────────────────────────
 
 load_dotenv()
@@ -146,8 +164,10 @@ RULES:
 - Do NOT use external knowledge
 - Do NOT hallucinate or invent statistics / claims
 - If data is insufficient, explicitly say so
-- Keep the report factual, concise, and readable
-- Cite sources clearly
+- Keep the report factual, concise, and well-written
+- Write in clean prose — NO markdown images, NO raw URLs inline, NO "--- SOURCE ---" markers
+- Do NOT reproduce any image tags, HTML, or source-separator lines from the input
+- Cite sources only as numbered references in the "sources" list
 
 VERIFIED RESEARCH DATA:
 {data}
@@ -155,7 +175,7 @@ VERIFIED RESEARCH DATA:
 SOURCE URLS:
 {sources}
 
-Return ONLY a valid JSON object — no markdown, no extra text — in exactly \
+Return ONLY a valid JSON object — no markdown fences, no extra text — in exactly \
 this structure:
 {{
     "title": "<descriptive report title>",
@@ -263,18 +283,18 @@ def process_content(content: str) -> list:
             summary    = parsed.get("summary", "").strip()
             key_points = parsed.get("key_points", [])
 
-            # If LLM returned empty content fall back to raw text
+            # If LLM returned empty content fall back to raw text (cleaned)
             if not summary and not key_points:
                 logger.warning("Chunk %d: LLM returned empty — using raw fallback", idx + 1)
-                summary = chunk[:600].strip()
+                summary = _clean_chunk(chunk)
 
             processed_chunks.append({"summary": summary, "key_points": key_points})
 
         except Exception as exc:
-            # Surface the real error, then fall back to raw text
+            # Surface the real error, then fall back to cleaned raw text
             logger.error("Chunk %d LLM error (%s): %s", idx + 1, type(exc).__name__, exc)
             processed_chunks.append({
-                "summary":    chunk[:600].strip(),
+                "summary":    _clean_chunk(chunk),
                 "key_points": [],
             })
 
@@ -320,13 +340,16 @@ def generate_report(processed_data: str, sources) -> dict:
 
     except Exception as exc:
         logger.error("Writer LLM error (%s): %s", type(exc).__name__, exc)
-        # Return a minimal report built from raw data so the user gets something
+        # Build a minimal but clean fallback — strip all source markers / image noise
+        clean = _clean_chunk(compact_data, max_len=1200)
+        intro  = clean[:350].strip()
+        detail = clean[350:950].strip()
         return {
-            "title":        "Research Summary",
-            "introduction": compact_data[:400],
+            "title":        "Research Overview",
+            "introduction": intro or "Insufficient data was retrieved for this query.",
             "key_findings": [],
-            "analysis":     compact_data[400:1200],
-            "conclusion":   "Report generated from raw data due to a processing error.",
+            "analysis":     detail or "Unable to extract detailed analysis from the retrieved sources.",
+            "conclusion":   "This is a partial result. Try rephrasing your query for a more complete report.",
             "sources":      compact_sources,
         }
 

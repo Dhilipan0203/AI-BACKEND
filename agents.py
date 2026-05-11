@@ -156,18 +156,16 @@ this structure:
 """
 
 _WRITER_TEMPLATE = """\
-You are a professional research report writer.
+You are a professional research analyst. Write a detailed, well-structured research report \
+using ONLY the verified information provided below.
 
-Use ONLY the verified research information provided below.
-
-RULES:
-- Do NOT use external knowledge
-- Do NOT hallucinate or invent statistics / claims
-- If data is insufficient, explicitly say so
-- Keep the report factual, concise, and well-written
-- Write in clean prose — NO markdown images, NO raw URLs inline, NO "--- SOURCE ---" markers
-- Do NOT reproduce any image tags, HTML, or source-separator lines from the input
-- Cite sources only as numbered references in the "sources" list
+STRICT RULES:
+- Use ONLY the data provided — no external knowledge, no invented facts or statistics
+- Write clean, readable English prose — no navigation menus, no cookie notices, no ads
+- Do NOT reproduce website navigation items (HOME, WORLD, BUSINESS, etc.)
+- Do NOT include image tags, raw URLs in paragraphs, or "--- SOURCE ---" markers
+- If data is thin, say so honestly rather than padding with noise
+- Every claim must come directly from the research data
 
 VERIFIED RESEARCH DATA:
 {data}
@@ -175,31 +173,55 @@ VERIFIED RESEARCH DATA:
 SOURCE URLS:
 {sources}
 
-Return ONLY a valid JSON object — no markdown fences, no extra text — in exactly \
-this structure:
-{{
-    "title": "<descriptive report title>",
-    "introduction": "<introductory paragraph>",
-    "key_findings": [
-        "<finding 1>",
-        "<finding 2>",
-        "<finding 3>"
-    ],
-    "analysis": "<detailed analytical paragraph>",
-    "conclusion": "<concluding paragraph>",
-    "sources": ["<url 1>", "<url 2>"]
-}}
+Write the complete research report in clean Markdown using EXACTLY this structure \
+(fill every section with real content from the data above):
+
+# [Write a specific, descriptive title about this topic]
+
+[Write 2-3 sentences introducing the topic and what the research covers]
+
+## Key Findings
+
+- [Specific finding directly from the research data]
+- [Specific finding directly from the research data]
+- [Specific finding directly from the research data]
+- [Add more findings if the data supports them]
+
+## Detailed Analysis
+
+[Write 2-4 paragraphs of in-depth analysis based strictly on the research data. \
+Explain context, significance, and implications.]
+
+## Conclusion
+
+[Write 2-3 sentences summarising the main takeaways from the research.]
+
+## Sources
+
+{sources}
 """
 
 reader_prompt = PromptTemplate.from_template(_READER_TEMPLATE)
 writer_prompt = PromptTemplate.from_template(_WRITER_TEMPLATE)
+
+# Writer chain is NOT cached globally — recreate each call to avoid stale errors
+def _make_writer_chain():
+    api_key = os.getenv("GOOGLE_API_KEY")
+    if not api_key:
+        raise RuntimeError("GOOGLE_API_KEY is not set.")
+    llm = ChatGoogleGenerativeAI(
+        model=GEMINI_MODEL,
+        google_api_key=api_key,
+        temperature=0.3,          # slightly higher = better prose
+        max_output_tokens=4096,
+    )
+    return writer_prompt | llm | StrOutputParser()
 
 
 # ─── LAZY LLM + CHAIN FACTORY ─────────────────────────────────────────────────
 # Built on first use — a missing GOOGLE_API_KEY will NOT crash startup.
 
 _reader_chain = None
-_writer_chain = None
 
 
 def _make_llm(max_output_tokens: int = 2048) -> ChatGoogleGenerativeAI:
@@ -224,13 +246,6 @@ def _get_reader_chain():
     if _reader_chain is None:
         _reader_chain = reader_prompt | _make_llm(max_output_tokens=2048) | StrOutputParser()
     return _reader_chain
-
-
-def _get_writer_chain():
-    global _writer_chain
-    if _writer_chain is None:
-        _writer_chain = writer_prompt | _make_llm(max_output_tokens=4096) | StrOutputParser()
-    return _writer_chain
 
 
 # ─── SEARCH CACHE ─────────────────────────────────────────────────────────────
@@ -304,54 +319,102 @@ def process_content(content: str) -> list:
 
 # ─── GENERATE REPORT (Writer Agent) ──────────────────────────────────────────
 
-def generate_report(processed_data: str, sources) -> dict:
-    """
-    Produce a structured research report from processed content.
+_NAV_NOISE_RE = re.compile(
+    r'^(?:HOME|WORLD|INDIA|BUSINESS|SPORT|HEALTH|TECH|POLITICS|SCIENCE|'
+    r'ENTERTAINMENT|MAGAZINE|DEFENCE|MIDDLE\s*EAST|SUBSCRIBE|MENU|LOGIN|'
+    r'SIGN\s*IN|SEARCH|ABOUT|CONTACT|FOLLOW\s*US)\s*$',
+    re.IGNORECASE | re.MULTILINE,
+)
 
-    Falls back to a minimal dict if the LLM call fails entirely.
+
+def _strip_nav_noise(text: str) -> str:
+    """Remove website navigation lines and broken markdown link fragments."""
+    # Remove nav menu lines
+    text = _NAV_NOISE_RE.sub('', text)
+    # Remove plain markdown links [text](url) — keep text only
+    text = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', text)
+    # Remove broken link fragments like ](url "title")
+    text = re.sub(r'\]\([^)]*\)', '', text)
+    # Remove bare http(s) URLs
+    text = re.sub(r'https?://\S+', '', text)
+    text = re.sub(r'\n{3,}', '\n\n', text)
+    return text.strip()
+
+
+def generate_report(processed_data: str, sources) -> str:
+    """
+    Produce a clean Markdown research report from processed content.
+    Returns a plain string (not a dict) — pipeline._format_report_to_markdown
+    passes strings through unchanged.
     """
     logger.warning("Writer Agent started")
 
-    if not processed_data:
-        return {
-            "title":        "No Report",
-            "introduction": "Insufficient data",
-            "key_findings": [],
-            "analysis":     "No usable information found.",
-            "conclusion":   "Unable to generate report.",
-            "sources":      list(sources) if sources else [],
-        }
+    compact_sources_str = "\n".join(list(sources)[:3]) if sources else "No sources available"
 
-    compact_data    = str(processed_data)[:4000]
-    compact_sources = list(sources)[:3] if sources else []
+    if not processed_data or not processed_data.strip():
+        return (
+            "# Research Report\n\n"
+            "Insufficient data was retrieved for this query. "
+            "Please try rephrasing your question.\n\n"
+            f"## Sources\n\n{compact_sources_str}"
+        )
+
+    # Clean the processed data before sending to Writer
+    compact_data = _strip_nav_noise(
+        _clean_chunk(str(processed_data), max_len=4500)
+    )
+
+    if not compact_data.strip():
+        return (
+            "# Research Report\n\n"
+            "The retrieved sources did not contain enough readable content for this query.\n\n"
+            f"## Sources\n\n{compact_sources_str}"
+        )
 
     try:
-        raw    = _get_writer_chain().invoke({
+        # Fresh chain each call — avoids stale cached chain after prior errors
+        chain  = _make_writer_chain()
+        report = chain.invoke({
             "data":    compact_data,
-            "sources": str(compact_sources),
+            "sources": compact_sources_str,
         })
-        parsed = _safe_parse_json(raw, _WRITER_DEFAULTS.copy())
+        report = report.strip()
 
-        if not parsed.get("sources"):
-            parsed["sources"] = compact_sources
+        # If Gemini accidentally returned JSON, convert it gracefully
+        if report.startswith("{"):
+            parsed = _safe_parse_json(report, {})
+            if parsed.get("title"):
+                lines = [f"# {parsed['title']}"]
+                if parsed.get("introduction"):
+                    lines.append(f"\n{parsed['introduction']}")
+                if parsed.get("key_findings"):
+                    lines.append("\n## Key Findings")
+                    for f in parsed["key_findings"]:
+                        lines.append(f"- {f}")
+                if parsed.get("analysis"):
+                    lines.append(f"\n## Detailed Analysis\n\n{parsed['analysis']}")
+                if parsed.get("conclusion"):
+                    lines.append(f"\n## Conclusion\n\n{parsed['conclusion']}")
+                lines.append(f"\n## Sources\n\n{compact_sources_str}")
+                report = "\n".join(lines)
 
-        logger.warning("Writer Agent completed")
-        return parsed
+        # Final safety strip — remove any navigation noise Gemini might echo
+        report = _strip_nav_noise(report)
+
+        logger.warning("Writer Agent completed — %d chars", len(report))
+        return report if report.strip() else (
+            f"# Research Report\n\n{compact_data[:800]}\n\n## Sources\n\n{compact_sources_str}"
+        )
 
     except Exception as exc:
         logger.error("Writer LLM error (%s): %s", type(exc).__name__, exc)
-        # Build a minimal but clean fallback — strip all source markers / image noise
-        clean = _clean_chunk(compact_data, max_len=1200)
-        intro  = clean[:350].strip()
-        detail = clean[350:950].strip()
-        return {
-            "title":        "Research Overview",
-            "introduction": intro or "Insufficient data was retrieved for this query.",
-            "key_findings": [],
-            "analysis":     detail or "Unable to extract detailed analysis from the retrieved sources.",
-            "conclusion":   "This is a partial result. Try rephrasing your query for a more complete report.",
-            "sources":      compact_sources,
-        }
+        # Clean fallback — show the best summary text we have
+        clean = _strip_nav_noise(compact_data)
+        return (
+            f"# Research Summary\n\n"
+            f"{clean[:600]}\n\n"
+            f"## Sources\n\n{compact_sources_str}"
+        )
 
 
 # ─── SELF-TEST ────────────────────────────────────────────────────────────────

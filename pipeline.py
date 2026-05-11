@@ -201,7 +201,15 @@ def is_valid_content(text: str, min_words: int = MIN_WORDS) -> bool:
         "subscribe to read", "sign in to continue", "cloudflare",
     ]
     lower = text.lower()
-    return not any(n in lower for n in noise)
+    if any(n in lower for n in noise):
+        return False
+    # Reject content that is mostly navigation-menu lines (short ALL-CAPS words)
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    if lines:
+        nav_lines = sum(1 for l in lines if len(l) < 25 and l.upper() == l and l.isalpha())
+        if nav_lines / len(lines) > 0.35:
+            return False
+    return True
 
 
 # ─── FORMAT HELPERS ───────────────────────────────────────────────────────────

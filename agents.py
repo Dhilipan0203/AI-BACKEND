@@ -12,14 +12,16 @@ import re
 import json
 import logging
 from functools import lru_cache
+from pathlib import Path
 from dotenv import load_dotenv
 
-from google import genai
-from google.genai import types
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_core.output_parsers import StrOutputParser
 
 from tools import web_search
 
-load_dotenv()
+# Load .env with explicit path so it works regardless of working directory
+load_dotenv(dotenv_path=Path(__file__).parent / ".env", override=False)
 
 logging.basicConfig(level=logging.WARNING, format="%(asctime)s | %(levelname)s | %(message)s")
 logger = logging.getLogger(__name__)
@@ -186,38 +188,31 @@ def generate_report(content: str, sources: tuple, query: str = "") -> str:
 
     api_key = os.getenv("GOOGLE_API_KEY")
     if not api_key:
+        logger.error("GOOGLE_API_KEY is not set in environment")
         return _wrap(
             f"# Research Report: {query}\n\n"
-            "Configuration error: GOOGLE_API_KEY is not set."
+            "Server configuration error: API key is missing. "
+            "Please contact the administrator."
         )
 
     try:
-        client = genai.Client(api_key=api_key)
+        llm = ChatGoogleGenerativeAI(
+            model=GEMINI_MODEL,
+            google_api_key=api_key,
+            temperature=0.35,
+            max_output_tokens=4096,
+        )
 
+        # Build prompt as a plain string — no PromptTemplate, no double-variable issues
         prompt = _REPORT_PROMPT.format(
             query=query or "the topic",
             data=content[:9000],
         )
 
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                temperature=0.35,
-                max_output_tokens=4096,
-                # Relax safety so political/celebrity topics aren't blocked
-                safety_settings=[
-                    types.SafetySetting(category="HARM_CATEGORY_HARASSMENT",        threshold="BLOCK_ONLY_HIGH"),
-                    types.SafetySetting(category="HARM_CATEGORY_HATE_SPEECH",       threshold="BLOCK_ONLY_HIGH"),
-                    types.SafetySetting(category="HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold="BLOCK_ONLY_HIGH"),
-                    types.SafetySetting(category="HARM_CATEGORY_DANGEROUS_CONTENT", threshold="BLOCK_ONLY_HIGH"),
-                ],
-            ),
-        )
-
-        report = (response.text or "").strip()
+        report = (llm | StrOutputParser()).invoke(prompt)
+        report = (report or "").strip()
         if not report:
-            raise RuntimeError("Gemini returned empty response")
+            raise RuntimeError("LLM returned empty response")
 
         # Safety pass — remove any UI noise Gemini echoed
         report = _UI_RE.sub('', report)

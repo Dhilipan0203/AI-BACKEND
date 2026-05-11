@@ -23,13 +23,14 @@ import time
 import traceback
 from typing import Optional, Callable
 
+from pathlib import Path
 from dotenv import load_dotenv
-from google import genai
-from google.genai import types
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_core.output_parsers import StrOutputParser
 
 from agents import search_agent, build_content, generate_report
 
-load_dotenv()
+load_dotenv(dotenv_path=Path(__file__).parent / ".env", override=False)
 
 logging.basicConfig(level=logging.WARNING, format="%(asctime)s | %(levelname)s | %(message)s")
 logger = logging.getLogger(__name__)
@@ -82,18 +83,14 @@ def _run_critic(report: str, source_content: str) -> dict:
     if not api_key:
         return _CRITIC_DEFAULTS.copy()
     try:
-        client = genai.Client(api_key=api_key)
+        llm    = ChatGoogleGenerativeAI(model=GEMINI_MODEL, google_api_key=api_key,
+                                        temperature=0.1, max_output_tokens=1024)
         prompt = _CRITIC_PROMPT.format(
             source=source_content[:4000],
             report=report[:4000],
         )
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=prompt,
-            config=types.GenerateContentConfig(temperature=0.1, max_output_tokens=1024),
-        )
-        text = response.text or ""
-        return _parse_json(text, _CRITIC_DEFAULTS.copy())
+        text = (llm | StrOutputParser()).invoke(prompt)
+        return _parse_json(text or "", _CRITIC_DEFAULTS.copy())
     except Exception as exc:
         logger.warning("Critic failed (non-fatal): %s", exc)
         return _CRITIC_DEFAULTS.copy()

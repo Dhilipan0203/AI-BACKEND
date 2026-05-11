@@ -61,19 +61,18 @@ _stats: dict = {
     "last_run":           None,               # dict — see /status schema
 }
 
-# Stage → (display name, role) mapping
+# Stage → (display name, role) mapping  [reader stage removed]
 _STAGE_AGENT = {
     "search": ("Researcher",  "Data Intelligence"),
     "scrape": ("Synthesizer", "Knowledge Fusion"),
-    "reader": ("Synthesizer", "Knowledge Fusion"),
     "writer": ("Architect",   "System Builder"),
     "critic": ("Validator",   "Quality Gate"),
 }
 
 _AGENT_DESC = {
     "Researcher":  "Searched and retrieved web sources",
-    "Synthesizer": "Scraped and processed source content",
-    "Architect":   "Generated structured research report",
+    "Synthesizer": "Extracted and cleaned source content",
+    "Architect":   "Generated detailed research report",
     "Validator":   "Reviewed report quality and accuracy",
 }
 
@@ -108,7 +107,7 @@ def _build_agent_list(timings: dict, total_elapsed: float) -> list:
     }]
 
     seen: set = set()
-    for stage in ["search", "scrape", "reader", "writer", "critic"]:
+    for stage in ["search", "scrape", "writer", "critic"]:
         if stage not in timings:
             continue
         name, role = _STAGE_AGENT[stage]

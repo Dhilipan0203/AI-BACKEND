@@ -1,6 +1,10 @@
 # ============================================================
 # main.py — FastAPI entry point
 #
+# FIX APPLIED: Routes changed from /chat → /api/chat
+#                                   /status → /api/status
+#              to match the Next.js frontend fetch calls.
+#
 # IMPORT ORDER IS CRITICAL:
 #   1. stdlib
 #   2. dotenv load  ← must happen before any local module import
@@ -49,7 +53,7 @@ app.add_middleware(
 
 # ─── In-memory stats (resets on server restart) ───────────────────────────────
 
-# Tavily free plan: 1000 API credits/month. Each /chat = 1 search credit.
+# Tavily free plan: 1000 API credits/month. Each /api/chat = 1 search credit.
 TAVILY_SEARCH_LIMIT = 1000
 
 _stats: dict = {
@@ -58,10 +62,10 @@ _stats: dict = {
     "failed_queries":     0,
     "response_times":     deque(maxlen=100),  # rolling window of last 100 runs
     "last_query_at":      None,               # ISO-8601 string
-    "last_run":           None,               # dict — see /status schema
+    "last_run":           None,               # dict — see /api/status schema
 }
 
-# Stage → (display name, role) mapping  [reader stage removed]
+# Stage → (display name, role) mapping
 _STAGE_AGENT = {
     "search": ("Researcher",  "Data Intelligence"),
     "scrape": ("Synthesizer", "Knowledge Fusion"),
@@ -96,14 +100,14 @@ def _build_step_tracker():
 
 
 def _build_agent_list(timings: dict, total_elapsed: float) -> list:
-    """Convert per-stage timings into the agent list returned by /status."""
+    """Convert per-stage timings into the agent list returned by /api/status."""
     agents = [{
-        "name":        "Orchestrator",
-        "role":        "Master Controller",
-        "status":      "done",
+        "name":         "Orchestrator",
+        "role":         "Master Controller",
+        "status":       "done",
         "duration_sec": total_elapsed,
-        "progress":    100,
-        "description": f"Coordinated full pipeline in {total_elapsed}s",
+        "progress":     100,
+        "description":  f"Coordinated full pipeline in {total_elapsed}s",
     }]
 
     seen: set = set()
@@ -127,33 +131,44 @@ def _build_agent_list(timings: dict, total_elapsed: float) -> list:
 
         seen.add(name)
         agents.append({
-            "name":        name,
-            "role":        role,
-            "status":      st,
+            "name":         name,
+            "role":         role,
+            "status":       st,
             "duration_sec": round(dur, 2),
-            "progress":    100 if st == "done" else 0,
-            "description": _AGENT_DESC.get(name, ""),
+            "progress":     100 if st == "done" else 0,
+            "description":  _AGENT_DESC.get(name, ""),
         })
 
     return agents
 
 
-# ─── Routes ───────────────────────────────────────────────────────────────────
+# ─── Request / Response models ────────────────────────────────────────────────
 
 class ChatRequest(BaseModel):
     message: str
 
 
+# ─── Routes ───────────────────────────────────────────────────────────────────
+
 @app.get("/")
 async def root():
+    """Health-check — confirms the server is reachable."""
     return {"status": "Backend Running"}
 
 
-@app.get("/status")
-async def status():
-    total  = _stats["total_queries"]
+@app.get("/health")
+async def health():
+    """Lightweight ping used by Render's health-check and the frontend keepalive."""
+    return {"status": "ok"}
+
+
+# ── /api/status ───────────────────────────────────────────────────────────────
+# FIXED: was @app.get("/status") — frontend calls /api/status
+@app.get("/api/status")
+async def api_status():
+    total   = _stats["total_queries"]
     success = _stats["successful_queries"]
-    times  = list(_stats["response_times"])
+    times   = list(_stats["response_times"])
     return {
         "total_queries":         total,
         "successful_queries":    success,
@@ -169,8 +184,10 @@ async def status():
     }
 
 
-@app.post("/chat")
-async def chat(req: ChatRequest):
+# ── /api/chat ─────────────────────────────────────────────────────────────────
+# FIXED: was @app.post("/chat") — frontend calls /api/chat
+@app.post("/api/chat")
+async def api_chat(req: ChatRequest):
     on_step, timings = _build_step_tracker()
     pipeline_start   = _time.time()
 
